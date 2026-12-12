@@ -1,237 +1,160 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-离线版主要操作模块 - 支持完全离线运行
-"""
+"""Read local files one page at a time. No intermediate page files."""
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
 
-from OCRInvoice import OfflineOCRInvoice
-from PDF2IMG import pdf2img
-from pandas import DataFrame
-from os import listdir
-import os
+import cv2
+import numpy as np
+import pymupdf as pdf
+from PIL import Image, ImageOps
 
-def ocr_pdf_offline(pdf_path, precision_mode, output_dir=None):
-    """
-    离线处理PDF文件中的发票
-    Args:
-        pdf_path: PDF文件路径
-        precision_mode: 精度模式 ('快速' 或 '高精')
-        output_dir: 输出目录（可选）
-    Returns:
-        dict: 包含识别结果的字典
-    """
+from layout import Box, aligned_tables, lines, ruled_tables
+from OCRInvoice import extract
+
+SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+
+
+@dataclass
+class Result:
+    path: Path
+    page: int
+    source: str = ""
+    text: str = ""
+    fields: dict = field(default_factory=dict)
+    tables: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    error: str = ""
+
+    @property
+    def kind(self):
+        if self.error:
+            return "失败"
+        if self.fields:
+            return "发票"
+        return "表格" if self.tables else "文档"
+
+    @property
+    def status(self):
+        return self.error or "；".join(self.warnings) or "完成"
+
+
+@cache
+def engine(detailed):
+    import rapidocr
+
+    # Explicit bundled paths bypass the runtime downloader, including on missing files.
+    root = Path(rapidocr.__file__).parent / "models"
+    return rapidocr.RapidOCR(params={
+        "Det.model_path": str(root / "PP-OCRv6_det_small.onnx"),
+        "Rec.model_path": str(root / "PP-OCRv6_rec_small.onnx"),
+        "Cls.model_path": str(root / "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
+        "Det.limit_type": "max",
+        "Det.limit_side_len": 1920 if detailed else 1024,
+        "Global.max_side_len": 2560 if detailed else 2000,
+        "Global.log_level": "error",
+        "EngineConfig.onnxruntime.intra_op_num_threads": 4,
+        "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+    })
+
+
+def analyze(path, page, source, boxes, gray):
+    rows = lines(boxes)
+    text = "\n".join("\t".join(b.text for b in row) for row in rows)
+    tables = ruled_tables(gray, rows) if gray is not None and rows else []
+    if not tables:
+        tables = aligned_tables(rows)
+    fields, warnings = extract(rows, tables)
+    if not text:
+        warnings.append("未识别到文字")
+    low = sum(b.score < 0.85 for b in boxes)
+    if low:
+        warnings.append(f"{low} 个文本框置信度偏低")
+    return Result(path, page, source, text, fields, tables, warnings)
+
+
+def read_boxes(bgr, ocr):
+    # Keep the orientation votes discarded by RapidOCR's convenience call.
+    img, record = ocr.preprocess_img(bgr)
+    det, cls, rec, crops = ocr.run_ocr_steps(img, record)
+    flags = ocr.get_rotated_180_flags(cls) or []
+    flipped = len(flags) >= 2 and sum(flags) > len(flags) * 0.6
+    result = ocr.build_final_output(bgr, det, cls, rec, crops, record)
+    return result, flipped
+
+
+def scan(path, page, rgb, detailed):
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ocr = engine(detailed)
+    result, flipped = read_boxes(bgr, ocr)
+    if result.boxes is not None:
+        widths, heights = np.ptp(result.boxes, axis=1).T
+        if np.count_nonzero(heights > widths * 1.5) > len(widths) * 0.6:
+            # The detector can miss short numbers in a sideways table.
+            bgr = np.ascontiguousarray(np.rot90(bgr, -1 if flipped else 1))
+            result, flipped = read_boxes(bgr, ocr)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    boxes = []
+    if result.txts:
+        polygons = result.boxes
+        dx, dy = (polygons[:, 1] - polygons[:, 0]).T
+        wide = dx > 3 * np.ptp(polygons[:, :, 1], axis=1)
+        angle = float(np.median(np.degrees(np.arctan2(dy[wide], dx[wide])))) if wide.sum() >= 3 else 0
+        if flipped or 0.6 < abs(angle) < 15:
+            h, w = gray.shape
+            matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle + 180 * flipped, 1)
+            gray = cv2.warpAffine(gray, matrix, (w, h), borderValue=255)
+            polygons = cv2.transform(polygons, matrix)
+        for points, text, score in zip(polygons, result.txts, result.scores):
+            boxes.append(Box(*points.min(axis=0), *points.max(axis=0), text, score))
+    return analyze(path, page, "PP-OCRv6", boxes, gray)
+
+
+def pdf_page(path, page, detailed, force):
+    number = page.number + 1
+    if not force:
+        words = page.get_text("words")
+        text = "".join(w[4] for w in words)
+        # A scan can contain a selectable page number or watermark.
+        sparse_scan = len(words) < 8 and any(
+            pdf.Rect(info["bbox"]).get_area() > page.rect.get_area() / 2
+            for info in page.get_image_info()
+        )
+        broken = "\ufffd" in text or any("\ue000" <= c <= "\uf8ff" for c in text)
+        if text and not sparse_scan and not broken:
+            page.set_rotation(0)
+            scale = min(1, 2000 / max(page.rect.width, page.rect.height))
+            boxes = [Box(*(v * scale for v in w[:4]), w[4]) for w in words]
+            gray = None
+            if page.get_cdrawings():
+                pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csGRAY)
+                gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+            return analyze(path, number, "PDF 文字", boxes, gray)
+    scale = min(3 if detailed else 2, 3000 / max(page.rect.width, page.rect.height))
+    pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale))
+    rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
+    return scan(path, number, rgb, detailed)
+
+
+def recognize(path, detailed=False, force=False):
+    path = Path(path)
     try:
-        print(f"开始处理PDF: {pdf_path}")
-        print(f"精度模式: {precision_mode}")
-        
-        # 创建结果DataFrame
-        invoice_info = DataFrame(columns=['文件地址', '开票公司', '发票号码', '日期', '金额（价税合计）', '项目名称'])
-        
-        # 转换PDF为图片
-        print("正在将PDF转换为图片...")
-        pdf_converter = pdf2img()
-        pdf_converter.pyMuPDF_fitz(pdf_path, output_dir=output_dir)
-        print(f"PDF转换完成，图片保存路径: {pdf_converter.imagePath}")
-        
-        # 初始化离线OCR识别器 - 使用全局预初始化的引擎
-        print("创建OCR引擎实例...")
-        ocr_engine = OfflineOCRInvoice()
-        
-        # 检查全局OCR引擎状态
-        if ocr_engine.ocr_engine is None:
-            print("ERROR: 全局OCR引擎未初始化，请确保应用启动时已完成预初始化")
-            return
-        
-        print(f"✅ 使用全局OCR引擎，模式: {precision_mode}")
-        
-        # 显示模型信息
-        model_info = ocr_engine.get_model_info()
-        print(f"OCR模型信息: {model_info}")
-        
-        # 处理所有转换后的图片
-        item_no = 1
-        processed_count = 0
-        
-        # 确保在路径不存在时变量可用，避免 NameError
-        image_files = []
-        
-        if os.path.exists(pdf_converter.imagePath):
-            image_files = [f for f in listdir(pdf_converter.imagePath) 
-                          if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))]
-            
-            print(f"找到 {len(image_files)} 个图片文件")
-            
-            for filename in image_files:
-                print(f"[{item_no}/{len(image_files)}] 正在处理: {filename}")
-                image_path = os.path.join(pdf_converter.imagePath, filename)
-                
-                # 执行OCR识别
-                result = ocr_engine.run_ocr(image_path)
-                # 确保结果有正确的长度（6个字段：文件路径, 公司名称, 发票号码, 日期, 金额, 项目名称）
-                while len(result) < 6:
-                    result.append('')  # 补充空字段
-                if len(result) > 6:
-                    result = result[:6]  # 截断多余字段
-                invoice_info.loc[item_no] = result
-                
-                # 显示识别结果
-                if result[1] or result[2]:  # 如果识别到公司名称或发票号码
-                    processed_count += 1
-                    print(f"  识别成功: 公司={result[1]}, 号码={result[2]}")
-                else:
-                    print(f"  未识别到发票信息")
-                
-                item_no += 1
-        
-        print(f"\n处理完成！")
-        print(f"总计处理: {len(image_files)} 个文件")
-        print(f"成功识别: {processed_count} 个发票")
-        print(f"识别率: {processed_count/len(image_files)*100:.1f}%" if image_files else "N/A")
-        
-        # 显示结果预览
-        print("\n识别结果预览:")
-        print(invoice_info.to_string(index=False, max_rows=10))
-        
-        # 返回结果数据供界面显示 - 修改为兼容新GUI的格式
-        invoice_list = []
-        if not invoice_info.empty:
-            # 将DataFrame转换为列表格式
-            for _, row in invoice_info.iterrows():
-                invoice_list.append([
-                    row['文件地址'],     # 文件路径
-                    row['开票公司'],     # 开票公司名称
-                    row['发票号码'],     # 发票号码
-                    row['日期'],        # 发票日期
-                    row['金额（价税合计）'], # 发票金额
-                    row['项目名称']      # 项目名称
-                ])
-        
-        result_data = {
-            "total_files": len(image_files) if 'image_files' in locals() else 0,
-            "processed_count": processed_count,
-            "success_rate": f"{processed_count/len(image_files)*100:.1f}%" if 'image_files' in locals() and image_files else "0%",
-            "invoice_data": invoice_list  # 新的格式，直接是列表
-        }
-        
-        return result_data
-        
-    except Exception as e:
-        print(f"PDF处理出错: {e}")
-        import traceback
-        traceback.print_exc()
-
-def ocr_images_offline(image_folder_path, precision_mode, output_dir=None):
-    """
-    离线处理图片文件夹中的发票
-    Args:
-        image_folder_path: 图片文件夹路径
-        precision_mode: 精度模式 ('快速' 或 '高精')
-        output_dir: 输出目录（可选）
-    Returns:
-        dict: 包含识别结果的字典
-    """
-    try:
-        print(f"开始处理图片文件夹: {image_folder_path}")
-        print(f"精度模式: {precision_mode}")
-        
-        # 创建结果DataFrame
-        invoice_info = DataFrame(columns=['文件地址', '开票公司', '发票号码', '日期', '金额（价税合计）', '项目名称'])
-        
-        # 初始化离线OCR识别器 - 使用全局预初始化的引擎
-        print("创建OCR引擎实例...")
-        ocr_engine = OfflineOCRInvoice()
-        
-        # 检查全局OCR引擎状态
-        if ocr_engine.ocr_engine is None:
-            print("ERROR: 全局OCR引擎未初始化，请确保应用启动时已完成预初始化")
-            return
-        
-        print(f"✅ 使用全局OCR引擎，模式: {precision_mode}")
-        
-        # 显示模型信息
-        model_info = ocr_engine.get_model_info()
-        print(f"OCR模型信息: {model_info}")
-        
-        # 处理文件夹中的所有图片
-        item_no = 1
-        processed_count = 0
-        supported_formats = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.webp')
-        
-        # 确保在路径不存在时变量可用，避免 NameError
-        image_files = []
-        
-        if os.path.exists(image_folder_path):
-            image_files = [f for f in listdir(image_folder_path) 
-                          if f.lower().endswith(supported_formats)]
-            
-            print(f"找到 {len(image_files)} 个图片文件")
-            
-            for filename in image_files:
-                print(f"[{item_no}/{len(image_files)}] 正在处理: {filename}")
-                image_path = os.path.join(image_folder_path, filename)
-                
-                # 执行OCR识别
-                result = ocr_engine.run_ocr(image_path)
-                # 确保结果有正确的长度（6个字段：文件路径, 公司名称, 发票号码, 日期, 金额, 项目名称）
-                while len(result) < 6:
-                    result.append('')  # 补充空字段
-                if len(result) > 6:
-                    result = result[:6]  # 截断多余字段
-                invoice_info.loc[item_no] = result
-                
-                # 显示识别结果
-                if result[1] or result[2]:  # 如果识别到公司名称或发票号码
-                    processed_count += 1
-                    print(f"  识别成功: 公司={result[1]}, 号码={result[2]}")
-                else:
-                    print(f"  未识别到发票信息")
-                
-                item_no += 1
-        
-        print(f"\n处理完成！")
-        print(f"总计处理: {len(image_files)} 个文件")
-        print(f"成功识别: {processed_count} 个发票")
-        print(f"识别率: {processed_count/len(image_files)*100:.1f}%" if image_files else "N/A")
-        
-        # 显示结果预览
-        print("\n识别结果预览:")
-        print(invoice_info.to_string(index=False, max_rows=10))
-        
-        # 返回结果数据供界面显示 - 修改为兼容新GUI的格式
-        invoice_list = []
-        if not invoice_info.empty:
-            # 将DataFrame转换为列表格式
-            for _, row in invoice_info.iterrows():
-                invoice_list.append([
-                    row['文件地址'],     # 文件路径
-                    row['开票公司'],     # 开票公司名称
-                    row['发票号码'],     # 发票号码
-                    row['日期'],        # 发票日期
-                    row['金额（价税合计）'], # 发票金额
-                    row['项目名称']      # 项目名称
-                ])
-        
-        result_data = {
-            "total_files": len(image_files) if 'image_files' in locals() else 0,
-            "processed_count": processed_count,
-            "success_rate": f"{processed_count/len(image_files)*100:.1f}%" if 'image_files' in locals() and image_files else "0%",
-            "invoice_data": invoice_list  # 新的格式，直接是列表
-        }
-        
-        return result_data
-        
-    except Exception as e:
-        print(f"图片处理出错: {e}")
-        import traceback
-        traceback.print_exc()
-
-# 保持向后兼容性
-def OCR_PDF(pdf_path, flag):
-    """向后兼容的PDF处理函数"""
-    return ocr_pdf_offline(pdf_path, flag)
-
-def OCR_IMGS(img_path, flag):
-    """向后兼容的图片处理函数"""  
-    return ocr_images_offline(img_path, flag)
-
-## 注意：正式应用通过 GUI 启动；原本的直跑测试代码已移除以降低噪音。
+        if path.suffix.lower() == ".pdf":
+            with pdf.open(path) as doc:
+                if doc.needs_pass:
+                    raise ValueError("请先解密 PDF")
+                for i in range(len(doc)):
+                    try:
+                        yield pdf_page(path, doc[i], detailed, force)
+                    except Exception as exc:  # noqa: BLE001 - preserve subsequent pages in a batch
+                        yield Result(path, i + 1, error=str(exc))
+        else:
+            with Image.open(path) as image:
+                for i in range(image.n_frames if image.format == "TIFF" else 1):
+                    image.seek(i)
+                    frame = ImageOps.exif_transpose(image)
+                    frame.thumbnail((3000, 3000))
+                    if "A" in frame.getbands() or "transparency" in frame.info:
+                        frame = Image.alpha_composite(Image.new("RGBA", frame.size, "white"), frame.convert("RGBA"))
+                    yield scan(path, i + 1, np.asarray(frame.convert("RGB")), detailed)
+    except Exception as exc:  # noqa: BLE001 - report decoder and inference failures per file
+        yield Result(path, 0, error=str(exc))

@@ -1,82 +1,18 @@
-# InvoiceVision Embedded Python 部署包
+# InvoiceVision Windows 离线包
 
-## 📦 部署包结构
+1. 将整个 ZIP 解压到本地可写目录，保留 `runtime` 和脚本的相对位置。
+2. 双击 `InvoiceVision.bat`。运行时已包含 Python、桌面界面和 PP-OCRv6 权重，无需另装 Python 或下载模型。
+3. 选择文件或文件夹后自动识别。文件夹会包含所有子目录。结果会追加，导出 Excel 前可逐页核对字段、表格和原文。
 
-```
-InvoiceVision/
-├── InvoiceVision.bat          # Windows启动脚本
-├── main.py                    # Python启动入口
-├── InvoiceVision.py           # 主程序
-├── OCRInvoice.py             # OCR引擎
-├── MainAction.py             # 批处理逻辑
-├── PDF2IMG.py                # PDF转换
-├── ModelManager.py           # 模型管理
-├── resource_utils.py         # 资源工具
-├── offline_config.json       # 配置文件
-├── python-embed/             # 内嵌Python运行时 (~160MB)
-│   ├── python.exe
-│   ├── python311.dll
-│   ├── Lib/site-packages/   # 包含PaddleOCR等依赖
-│   └── ...
-├── models/                   # 外部模型目录（默认轻量模型）
-│   ├── PP-OCRv5_mobile_det/
-│   ├── PP-OCRv5_mobile_rec/
-│   ├── ch_ppocr_mobile_v2.0_cls/
-│   └── ...
-└── README_DEPLOYMENT.md     # 本文件
+默认自动识别适合带文字的 PDF 和一般扫描件。小字模糊可试“精细识别”。PDF 能选中文字但复制后乱码、内容残缺时可用“强制 OCR”。
+
+建议使用 Windows 10/11 x64。如双击无响应，在解压目录打开 PowerShell 查看启动错误。
+
+```powershell
+.\runtime\python.exe main.py
+.\runtime\python.exe diagnose.py --ocr
 ```
 
-## 🚀 使用方法
+若提示缺少 MSVCP 或 VCRUNTIME，请安装 Microsoft Visual C++ x64 运行库。请勿只移动启动脚本，或在 ZIP 预览窗口中直接运行。
 
-### 方法1：双击启动 (推荐)
-直接双击 `InvoiceVision.bat` 文件启动程序
-
-### 方法2：命令行启动
-```bash
-python-embed\python.exe main.py
-```
-
-## ✅ 优势特点
-
-- **无需Python环境**: 用户电脑无需安装Python
-- **完全离线**: 所有依赖都已内置
-- **解压即用**: 无需安装，解压后直接运行
-- **体积合理**: 总大小约200MB，包含完整OCR环境
-- **兼容性强**: Windows 7+系统都能运行
-
-## 🔧 技术实现
-
-采用**PyStand架构理念**，使用Python embeddable版本：
-- 主程序: `InvoiceVision.bat` → `main.py` → `InvoiceVision.py`
-- Python环境: 完全独立的embedded Python 3.11.9
-- OCR引擎: PaddleOCR 3.2.0 + PaddlePaddle 3.1.1
-- GUI框架: PyQt5 5.15.11
-
-## 📋 系统要求
-
-- Windows 7 x64 或更高版本
-- 200MB 磁盘空间
-- 2GB 内存 (推荐4GB)
-
-## 🆚 对比说明
-
-| 特性 | PyInstaller方案 | Embedded Python方案 |
-|------|----------------|-------------------|
-| 打包成功率 | ❌ 失败 | ✅ 100%成功 |
-| 文件大小 | 300+MB | ~200MB |
-| 启动速度 | 慢 | 快 |
-| 依赖兼容性 | ❌ 复杂依赖失败 | ✅ 完美兼容 |
-| 调试友好性 | ❌ 打包后不可见 | ✅ 源码可见 |
-
-## 🎉 成功验证
-
-- ✅ PaddleOCR完全正常工作
-- ✅ PyQt5 GUI完美显示
-- ✅ 所有OCR功能正常
-- ✅ 发票字段提取准确
-- ✅ 批量处理功能完整
-- ✅ 模型管理系统运行良好
-
----
-
-**结论**: 采用UMI-OCR验证的Embedded Python方案，彻底解决了复杂依赖的打包问题，实现了真正的"解压即用"部署体验！
+所有识别在本机完成。Excel 含完整文件路径和识别原文，分享前请检查敏感信息。识别结果需要人工复核，本程序不验证发票真伪。
