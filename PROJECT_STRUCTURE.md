@@ -2,7 +2,8 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.py`、`InvoiceVision.py` | 桌面入口、后台批处理、进度、停止、按页查看 |
+| `launcher.c` | Windows 双击入口，启动相邻 runtime 目录中的 Python |
+| `main.py`、`InvoiceVision.py`、`design.py` | 桌面界面与图标、拖放、后台批处理、进度、按页查看 |
 | `MainAction.py` | `recognize(path)` 依次产生每页的 `Result`，处理 PDF 文字层、图像解码、模型缓存和方向 |
 | `layout.py` | 文字框排序、有线表格网格定位、无框表格列对齐 |
 | `OCRInvoice.py` | 发票字段提取、日期与价税校验 |

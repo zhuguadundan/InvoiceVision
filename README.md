@@ -4,7 +4,7 @@ Windows 离线中文发票与表格识别工具。支持 PDF、PNG、JPEG、BMP�
 
 ## 使用
 
-已有离线部署包时，完整解压后双击 `InvoiceVision.bat`。详见[部署说明](README_DEPLOYMENT.md)。
+使用 Windows 10 22H2 / 11 x64 离线包时，完整解压后双击 `InvoiceVision.exe`。Python、VC++ 运行库、Qt 和 OCR 权重已随包提供。详见[部署说明](README_DEPLOYMENT.md)。
 
 源码运行建议使用 Windows 10/11 x64、Python 3.12 和 [uv](https://docs.astral.sh/uv/)。
 
@@ -16,7 +16,7 @@ uv pip install -r requirements.txt
 
 也可以在带 pip 的 Python 3.12 虚拟环境里运行 `python install.py` 和 `python InvoiceVision.py`。首次安装需要下载依赖，RapidOCR 3.10.1 的安装包已包含 PP-OCRv6 small 检测与识别权重。无需旧版的 models 目录、PaddlePaddle 或 offline_config.json。
 
-1. 选择文件或文件夹后开始识别。重复导入会追加到当前列表，停止操作在当前页结束后生效。
+1. 拖入或选择文件、文件夹后开始识别。文件夹会包含所有子目录。重复导入会追加到当前列表，停止操作在当前页结束后生效。
 2. 在左侧选择一页，右侧可以核对字段、表格和原文。缺失关键字段、低置信度文字、价税不一致和读取失败会显示提示。
 3. 点击“导出 Excel”。汇总表保留文件路径、页码、来源和核对提示。表格按文件、页码、表序号、行序号展开，原文按行保存。编号和税号保持文本格式，金额为数值。
 
@@ -57,7 +57,9 @@ Windows x64、Ryzen 7 8745HS、CPU 推理。六张自建发票各生成一份图
 
 复测旧版时，在已配置好模型的旧版仓库根目录使用其 Python 运行新版 `tests/benchmark.py` 的绝对路径并追加 `--legacy`。两边使用同一台电脑和微软雅黑字体。测试文件在临时目录生成。
 
-打包需要联网和 uv。脚本下载并校验 Python 3.12.10 x64 嵌入版，安装依赖，通过中文 OCR 自检后生成 `dist/InvoiceVision-win64.zip`。发布包不含工作目录里的票据和测试文件。
+打包机需联网并安装 uv、Visual Studio 2022 Build Tools（MSVC x64、Windows SDK）及上述 Python 依赖。脚本编译静态链接的启动器，下载并校验 Python 3.12.10 x64 嵌入版，将可再发行的 VC++ 库放在解释器目录中。只保留需要的 Qt 模块，省略 PDF 版面模型、视频和 AVIF 编解码器。
+
+脚本用包内解释器和隔离的环境变量执行 OCR 自检与完整测试，通过后生成 `dist/InvoiceVision-win64.zip`。若构建机装有含 SFX 模块的 7-Zip，还会生成 `dist/InvoiceVision-win64-Extract.exe`。两者均不含工作目录里的票据和测试文件。启动器和自解压程序未签名。
 
 ## Python 集成
 

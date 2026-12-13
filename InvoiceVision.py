@@ -1,24 +1,26 @@
 """Windows desktop entry point for offline invoice and table recognition."""
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 # On Windows, ONNX Runtime must load before PyQt5 to avoid a native crash.
 import onnxruntime  # noqa: F401
 import PyQt5
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QIcon
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -26,6 +28,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from design import LOGO, PAPER, STYLE, icon, vector
 from export import export_excel
 from MainAction import SUFFIXES, recognize
 
@@ -62,7 +65,8 @@ def table(headers):
     view.verticalHeader().hide()
     view.verticalHeader().setDefaultSectionSize(40)
     view.horizontalHeader().setStretchLastSection(True)
-    view.setAlternatingRowColors(True)
+    view.setFocusPolicy(Qt.NoFocus)
+    view.setWordWrap(False)
     view.setShowGrid(False)
     return view
 
@@ -76,109 +80,187 @@ def add_row(view, values):
         view.setItem(row, i, item)
 
 
+def label(text, style):
+    widget = QLabel(text)
+    widget.setObjectName(style)
+    widget.setTextFormat(Qt.PlainText)
+    return widget
+
+
+def panel(layout, name="panel"):
+    widget = QWidget()
+    widget.setObjectName(name)
+    widget.setLayout(layout)
+    return widget
+
+
+def button(text, symbol, action, primary=False):
+    control = QPushButton(icon(symbol, "white" if primary else "#536779"), "  " + text, clicked=action)
+    control.setCursor(Qt.PointingHandCursor)
+    if primary:
+        control.setObjectName("primary")
+    return control
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("InvoiceVision · 发票与表格识别")
-        self.resize(1210, 740)
+        self.resize(1220, 784)
+        self.setWindowIcon(QIcon(vector(LOGO, 64, 64)))
+        self.setAcceptDrops(True)
         self.results = []
         self.worker = None
-        pane = QWidget()
-        self.setCentralWidget(pane)
-        layout = QVBoxLayout(pane)
-        layout.setContentsMargins(24, 20, 24, 18)
-        layout.setSpacing(16)
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.setCentralWidget(panel(layout, "workspace"))
+
         header = QHBoxLayout()
-        title = QLabel("InvoiceVision")
-        title.setObjectName("title")
-        header.addWidget(title)
-        header.addWidget(QLabel("  /   发票与表格识别"))
+        header.setContentsMargins(28, 16, 28, 16)
+        header.setSpacing(12)
+        mark = QLabel()
+        mark.setPixmap(vector(LOGO, 36, 36))
+        header.addWidget(mark)
+        header.addWidget(label("InvoiceVision", "brand"))
+        header.addWidget(label("   /    发票与表格识别", "muted"))
         header.addStretch()
-        badge = QLabel("●  本地离线    PP-OCRv6")
-        badge.setObjectName("badge")
-        header.addWidget(badge)
-        layout.addLayout(header)
+        shield = QLabel()
+        shield.setPixmap(icon("shield", "#08776c").pixmap(18, 18))
+        header.addWidget(shield)
+        header.addWidget(label("本地离线", "safe"))
+        header.addWidget(label("PP-OCRv6      ", "muted"))
+        self.mode = QTabBar()
+        self.mode.setObjectName("modes")
+        self.mode.setDrawBase(False)
+        self.mode.setCursor(Qt.PointingHandCursor)
+        for title, tip in [("自动识别", "优先读取 PDF 文字，扫描件自动使用 OCR"),
+                           ("精细识别", "提高扫描分辨率，适合密集小字"),
+                           ("强制 OCR", "忽略 PDF 文字层，适合文字乱码或残缺的页面")]:
+            self.mode.setTabToolTip(self.mode.addTab(title), tip)
+        header.addWidget(self.mode)
+        layout.addWidget(panel(header, "header"))
+
+        body = QVBoxLayout()
+        body.setContentsMargins(28, 24, 28, 20)
+        body.setSpacing(16)
+        layout.addLayout(body, 1)
+        welcome = QVBoxLayout()
+        welcome.setSpacing(14)
+        welcome.addStretch()
+        art = QLabel()
+        art.setPixmap(vector(PAPER, 242, 143, "0 0 228 135"))
+        welcome.addWidget(art, 0, Qt.AlignCenter)
+        welcome.addWidget(label("拖入发票或表格，开始识别", "intro"), 0, Qt.AlignCenter)
+        welcome.addWidget(label("支持 PDF、PNG、JPG、BMP、TIFF 和 WebP，可一次添加多个文件", "muted"), 0, Qt.AlignCenter)
+        welcome.addSpacing(10)
+        actions = QHBoxLayout()
+        actions.setSpacing(14)
+        actions.addStretch()
+        actions.addWidget(button("选择文件", "file", self.choose_files, True))
+        actions.addWidget(button("选择文件夹", "folder", self.choose_folder))
+        actions.addStretch()
+        welcome.addLayout(actions)
+        welcome.addStretch()
+        self.drop = panel(welcome, "drop")
+        body.addWidget(self.drop, 1)
+
         bar = QHBoxLayout()
-        self.files = QPushButton("选择文件", clicked=self.choose_files)
-        self.files.setObjectName("primary")
-        self.folder = QPushButton("选择文件夹（含子目录）", clicked=self.choose_folder)
-        self.mode = QComboBox()
-        self.mode.addItems(["自动识别", "精细识别", "强制 OCR"])
-        self.mode.setToolTip("精细识别提高扫描分辨率。PDF 文字层错误时选强制 OCR。")
-        self.cancel = QPushButton("停止", clicked=self.stop)
-        self.clear = QPushButton("清空", clicked=self.reset)
-        self.export = QPushButton("导出 Excel", clicked=self.save)
-        self.export.setObjectName("primary")
-        for item in [self.files, self.folder, self.mode, self.cancel]:
-            bar.addWidget(item)
+        bar.setSpacing(10)
+        bar.addWidget(label("识别结果", "heading"))
+        self.count = label("", "muted")
+        bar.addWidget(self.count)
         bar.addStretch()
-        bar.addWidget(self.clear)
-        bar.addWidget(self.export)
-        layout.addLayout(bar)
-        split = QSplitter()
-        self.summary = table(["文件", "页", "类型", "含税金额", "核对提示"])
-        for i, width in enumerate([205, 48, 72, 105]):
+        self.files = button("添加文件", "file", self.choose_files)
+        self.folder = button("添加文件夹", "folder", self.choose_folder)
+        self.folder.setToolTip("包含所有子目录")
+        self.cancel = QPushButton("停止", clicked=self.stop)
+        self.clear = button("清空", "clear", self.reset)
+        self.export = button("导出 Excel", "export", self.save, True)
+        for item in [self.files, self.folder, self.cancel, self.clear, self.export]:
+            bar.addWidget(item)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.toolbar = panel(bar, "toolbar")
+        body.addWidget(self.toolbar)
+
+        self.split = QSplitter()
+        self.split.setHandleWidth(16)
+        self.split.setChildrenCollapsible(False)
+        self.summary = table(["文件名", "页码", "类型", "含税金额", "状态"])
+        self.summary.horizontalHeader().setStretchLastSection(False)
+        self.summary.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.summary.horizontalHeader().setMinimumSectionSize(62)
+        self.summary.verticalHeader().setDefaultSectionSize(48)
+        for i, width in enumerate([62, 74, 120, 112], 1):
             self.summary.setColumnWidth(i, width)
         self.summary.currentCellChanged.connect(self.show_result)
+        left = QVBoxLayout()
+        left.setContentsMargins(8, 10, 8, 10)
+        left.addWidget(self.summary)
+        self.split.addWidget(panel(left))
+        right = QVBoxLayout()
+        right.setContentsMargins(14, 10, 14, 12)
         self.tabs = QTabWidget()
         self.fields = table(["字段", "识别结果"])
-        self.fields.setColumnWidth(0, 145)
+        self.fields.setColumnWidth(0, 155)
+        self.fields.horizontalHeader().hide()
+        self.fields.verticalHeader().setDefaultSectionSize(39)
         self.grid = table([])
         self.grid.verticalHeader().show()
+        self.grid.horizontalHeader().setMinimumSectionSize(85)
         self.grid.setShowGrid(True)
         self.raw = QPlainTextEdit(readOnly=True)
         self.tabs.addTab(self.fields, "发票字段")
         self.tabs.addTab(self.grid, "表格")
         self.tabs.addTab(self.raw, "原文")
-        split.addWidget(self.summary)
-        split.addWidget(self.tabs)
-        split.setSizes([640, 510])
-        layout.addWidget(split, 1)
-        self.status = QLabel()
-        self.status.setTextFormat(Qt.PlainText)
-        layout.addWidget(self.status)
+        right.addWidget(self.tabs)
+        self.split.addWidget(panel(right))
+        self.split.setSizes([660, 500])
+        body.addWidget(self.split, 1)
+        self.status = label("", "muted")
+        self.status.setWordWrap(True)
+        body.addWidget(self.status)
+        self.setStyleSheet(STYLE)
         self.reset()
-        self.setStyleSheet("""
-            QWidget { color: #233446; font: 14px 'Microsoft YaHei UI'; }
-            QMainWindow { background: #f4f7fa; }
-            #title { font: bold 26px 'Segoe UI'; color: #163744; }
-            #badge { color: #08766a; font-size: 13px; }
-            QPushButton, QComboBox { background: white; border: 1px solid #d3dfe5;
-                border-radius: 6px; padding: 8px 16px; }
-            QComboBox { padding-right: 28px; }
-            QComboBox::drop-down { border: none; width: 26px; }
-            #primary { background: #08776c; color: white; border-color: #08776c; }
-            QPushButton:hover { border-color: #0c8975; }
-            #primary:hover { background: #006258; }
-            QPushButton:disabled, #primary:disabled { background: #e8eef3; color: #8294a3;
-                border-color: #dee6ed; }
-            QTableWidget, QPlainTextEdit { background: white; alternate-background-color: #f9fbfc;
-                border: 1px solid #dde6ec; gridline-color: #e1e9ee; selection-background-color: #d5f2ec;
-                selection-color: #104a45; }
-            QTableWidget::item { padding: 4px; }
-            QHeaderView::section, QTabBar::tab { background: #eaf0f5; border: none;
-                padding: 10px 8px; color: #475e72; }
-            QTabBar::tab { padding: 10px 20px; }
-            QTabBar::tab:selected { background: white; color: #08776c;
-                border-bottom: 2px solid #08776c; }
-            QTabWidget::pane { border: none; }
-            QSplitter::handle { width: 14px; }
-        """)
+
+    def dragEnterEvent(self, event):
+        if self.files.isEnabled() and any(u.isLocalFile() for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+            self.drop.setProperty("hover", True)
+            self.drop.style().polish(self.drop)
+
+    def dragLeaveEvent(self, event):
+        self.drop.setProperty("hover", False)
+        self.drop.style().polish(self.drop)
+
+    def dropEvent(self, event):
+        self.dragLeaveEvent(event)
+        if self.files.isEnabled():
+            self.add_paths([Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()])
+            event.acceptProposedAction()
 
     def choose_files(self):
         patterns = " ".join("*" + s for s in SUFFIXES)
         paths, _ = QFileDialog.getOpenFileNames(self, "选择 PDF 或图片", "", f"文档 ({patterns})")
         if paths:
-            self.start([Path(path) for path in paths])
+            self.add_paths([Path(path) for path in paths])
 
     def choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        folder = QFileDialog.getExistingDirectory(self, "选择文件夹（含子目录）")
         if folder:
-            paths = sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in SUFFIXES and p.is_file())
-            if paths:
-                self.start(paths)
-            else:
-                self.status.setText("此文件夹内没有支持的 PDF 或图片。")
+            self.add_paths([Path(folder)])
+
+    def add_paths(self, paths):
+        files = {}
+        for path in paths:
+            candidates = sorted(path.rglob("*")) if path.is_dir() else [path]
+            for item in candidates:
+                if item.suffix.lower() in SUFFIXES and item.is_file():
+                    files[item] = None
+        if files:
+            self.start(list(files))
+        else:
+            self.status.setText("没有找到支持的 PDF 或图片。")
 
     def reset(self):
         self.results.clear()
@@ -188,9 +270,14 @@ class Window(QMainWindow):
         self.grid.setColumnCount(0)
         self.raw.clear()
         self.busy(False)
-        self.status.setText("选择 PDF、图片或文件夹即可开始。连续导入的结果会追加到列表中。")
+        self.status.setText("文件夹会包含子目录。识别过程在本机完成，文件不会上传。")
 
     def busy(self, active):
+        populated = active or bool(self.results)
+        self.drop.setVisible(not populated)
+        self.toolbar.setVisible(populated)
+        self.split.setVisible(populated)
+        self.count.setText(f"{len(self.results)} 条")
         for control in [self.files, self.folder, self.mode]:
             control.setEnabled(not active)
         self.cancel.setVisible(active)
@@ -208,12 +295,26 @@ class Window(QMainWindow):
 
     def receive(self, result):
         self.results.append(result)
+        self.count.setText(f"{len(self.results)} 条")
+        amount = result.fields.get("金额（价税合计）", "")
+        if result.error:
+            status, symbol, color = "失败", "failed", "#bb3b39"
+        elif result.warnings:
+            status, symbol, color = "待核对", "warning", "#aa5d00"
+        else:
+            status, symbol, color = "完成", "ok", "#08776c"
         add_row(self.summary, [result.path.name, result.page or "—", result.kind,
-                               result.fields.get("金额（价税合计）", ""), result.status])
+                               f"¥ {amount:,.2f}" if amount != "" else "—", status])
         row = len(self.results) - 1
-        self.summary.item(row, 0).setToolTip(str(result.path))
-        if result.warnings or result.error:
-            self.summary.item(row, 4).setForeground(QColor("#b34715"))
+        name = self.summary.item(row, 0)
+        name.setToolTip(str(result.path))
+        name.setIcon(icon("page", "#63849a"))
+        for col in (1, 2, 3):
+            self.summary.item(row, col).setTextAlignment(Qt.AlignCenter)
+        state = self.summary.item(row, 4)
+        state.setToolTip(result.status)
+        state.setIcon(icon(symbol, color))
+        state.setForeground(QColor(color))
         if not row:
             self.summary.setCurrentCell(0, 0)
 
@@ -223,9 +324,15 @@ class Window(QMainWindow):
         r = self.results[row]
         self.fields.setRowCount(0)
         for key, value in r.fields.items():
-            add_row(self.fields, [key, value])
+            if isinstance(value, Decimal):
+                value = f"¥ {value:,.2f}"
+            if key == "日期" and value:
+                value = f"{value[:4]}-{value[4:6]}-{value[6:]}"
+            add_row(self.fields, [key, "—" if value == "" else value])
         add_row(self.fields, ["识别来源", r.source])
         add_row(self.fields, ["核对提示", r.status])
+        for i in range(self.fields.rowCount()):
+            self.fields.item(i, 0).setForeground(QColor("#617586"))
         self.raw.setPlainText(r.error or r.text)
         self.grid.setRowCount(0)
         self.grid.setColumnCount(max((len(line) for grid in r.tables for line in grid), default=0))
@@ -267,6 +374,7 @@ class Window(QMainWindow):
 def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     window = Window()
     window.show()
     sys.exit(app.exec_())
