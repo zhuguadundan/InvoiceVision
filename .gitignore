@@ -132,3 +132,4 @@ templates/
 *.png
 *.jpg
 *.jpeg
+!tests/test_*.py
