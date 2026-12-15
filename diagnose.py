@@ -19,7 +19,7 @@ if __name__ == "__main__":
             page.insert_text((20, 60), "中文发票识别测试", fontsize=30, fontname="china-s")
             pix = page.get_pixmap()
             rgb = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3)
-            result = scan(Path("diagnose"), 1, rgb, False)
+            result, = scan(Path("diagnose"), 1, rgb, False)
             if "发票" not in result.text:
                 raise SystemExit("PP-OCRv6 self-test failed")
             print("PP-OCRv6 OK")

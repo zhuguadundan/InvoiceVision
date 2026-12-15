@@ -35,7 +35,7 @@ def export_excel(path, results):
     append(tables, ["文件地址", "页码", "表序号", "行序号", *[f"列{i+1}" for i in range(columns)]])
     append(text, ["文件地址", "页码", "行序号", "识别原文"])
     for r in results:
-        key = [str(r.path), r.page or ""]
+        key = [str(r.path), r.page_label or ""]
         append(summary, [*key, r.kind, *(r.fields.get(k, "") for k in FIELDS),
                          r.source, len(r.tables), r.status])
         for i, grid in enumerate(r.tables, 1):
