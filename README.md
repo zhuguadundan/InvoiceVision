@@ -2,11 +2,11 @@
 
 **把中文发票和表格批量整理成 Excel，在 Windows 上离线运行。**
 
-拖入 PDF、扫描件或照片，逐页核对发票字段、表格和识别原文，再导出一个 Excel 工作簿。识别和导出都在本机完成，票据不会上传。
+拖入发票 ZIP、PDF、扫描件或照片，核对购销双方、税额和商品明细，一次导出 Excel。识别和导出都在本机完成，票据不会上传。
 
-[下载自解压包](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.0/InvoiceVision-win64-Extract.exe) · [下载 ZIP](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.0/InvoiceVision-win64.zip) · [v3.0 发布说明与校验值](https://github.com/zhuguadundan/InvoiceVision/releases/tag/v3.0)
+[下载自解压包](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.1/InvoiceVision-win64-Extract.exe) · [下载 ZIP](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.1/InvoiceVision-win64.zip) · [v3.1 发布说明与校验值](https://github.com/zhuguadundan/InvoiceVision/releases/tag/v3.1)
 
-![InvoiceVision 识别结果。左侧列出每页的类型、含税金额和状态，右侧展示选中发票的字段](docs/results.png)
+![使用合成票据演示。第 1 页的两张票分别列为 1-1 和 1-2，底部显示跳过一张跨包重复票](docs/results.png)
 
 ## 下载与启动
 
@@ -14,24 +14,29 @@
 
 | 任选一个 | 大小 | 使用方法 |
 | --- | ---: | --- |
-| [自解压 EXE](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.0/InvoiceVision-win64-Extract.exe) | 90.5 MiB | 双击下载的文件，选择解压目录，无需安装 7-Zip |
-| [ZIP 便携包](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.0/InvoiceVision-win64.zip) | 123.4 MiB | 在 Windows 资源管理器中右键选择“全部解压” |
+| [自解压 EXE](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.1/InvoiceVision-win64-Extract.exe) | 90.5 MiB | 双击下载的文件，选择解压目录，无需安装 7-Zip |
+| [ZIP 便携包](https://github.com/zhuguadundan/InvoiceVision/releases/download/v3.1/InvoiceVision-win64.zip) | 123.4 MiB | 在 Windows 资源管理器中右键选择“全部解压” |
 
 解压完成后，打开 `InvoiceVision` 文件夹，双击 **`InvoiceVision.exe`**。请保留同级的 `runtime` 文件夹。GitHub 自动生成的 `Source code` 压缩包仅含源码。
 
-从 v2.x 升级时，请解压到新目录。无需复制旧模型或配置文件。程序未签名，Windows 可能提示“未知发布者”。请核对下载来源和发布页的 SHA-256。启动遇到问题时请参阅[离线部署与自检](README_DEPLOYMENT.md)。
+从旧版本升级时，请解压到新目录。无需复制旧模型或配置文件。程序未签名，Windows 可能提示“未知发布者”。请核对下载来源和发布页的 SHA-256。启动遇到问题时请参阅[离线部署与自检](README_DEPLOYMENT.md)。
+
+## v3.1 的发票处理
+
+- **直接导入发票 ZIP**　支持包内 PDF 和一层内嵌 ZIP，单个文件上限 128 MiB。程序优先读取内嵌原票，忽略随附的报销 Excel。无需手动解压票据。
+- **跳过重复票**　当前列表中通过 ZIP 导入的票据，只有 20 位发票号码和价税合计都相同才去重。单独导入的 PDF 和图片不参与跨包去重。要重跑同一批压缩包，请先清空列表。
+- **拆分上下拼票**　同一页上的多张数电票可分别查看和导出。页码 `1-2` 表示第 1 页的第 2 张票。
+- **核对商品明细**　识别换行商品名、规格型号和负数折扣行。对标准八列明细检查数量、单价、行金额及税额合计。遇到表头错列或数字粘连等问题时，OCR 会尝试重新识别，仍有疑点的记录会标记为“待核对”。
 
 ## 从文件到 Excel
 
-> 当前源码新增发票 ZIP 导入和上下拼票拆分，以上 v3.0 下载包暂不包含这两项功能。ZIP 中可包含 PDF 和一层内嵌 ZIP，优先读取内嵌原票，忽略报销 Excel。通过 ZIP 导入的发票按 20 位发票号码和价税合计去重，详见[操作说明](README_DEPLOYMENT.md#操作)。
-
-1. **导入**　拖入文件或文件夹，支持 PDF、PNG、JPEG、BMP、TIFF 和 WebP。选择文件夹会包含所有子目录，后续导入会追加到当前列表。
+1. **导入**　拖入文件或文件夹，支持发票 ZIP、PDF、PNG、JPEG、BMP、TIFF 和 WebP。选择文件夹会包含所有子目录，后续导入会追加到当前列表。
 2. **核对**　点击左侧任一行，在右侧切换“发票字段”“表格”和“原文”。先处理“待核对”和“失败”的记录。缺少关键字段、文字置信度低或价税不一致时，程序会给出提示。
-3. **导出**　点击“导出 Excel”，选择保存位置。金额以数值写入，发票号码和税号按文本保存，保留前导零和长号码。
+3. **导出**　点击“导出 Excel”，选择保存位置。汇总表中的金额以数值写入，发票号码和税号按文本保存，保留前导零和长号码。
 
 | 工作表 | 内容 |
 | --- | --- |
-| 汇总 | 每页一条记录，拆分出的发票各占一行。页码 1-2 表示第 1 页第 2 张票。包含来源、核对提示和 11 个发票字段 |
+| 汇总 | 每页一行，拼票拆分后每张票一行。包含文件地址、页码、识别来源、核对提示和 11 个发票字段 |
 | 表格 | 按文件、页码、表序号和行序号排列的单元格，便于查找多条明细 |
 | 原文 | 按页保留逐行文字，便于回查未提取的内容 |
 
@@ -60,14 +65,16 @@
 
 ## 性能与测试
 
+v3.1 在 Windows x64 上通过 23 项自动化测试，覆盖离线 OCR、桌面批量导入、拼票拆分、跨包去重、明细校验和 Excel 回读。仓库中的测试票据和界面截图均使用合成数据。
+
 在 Windows x64、Ryzen 7 8745HS 上，用六份合成发票分别生成图片和带文字层的 PDF。预热后各跑三轮，以下为每轮平均单页耗时的中位数，包括读取文件和提取字段，不含启动、界面渲染和 Excel 写入。
 
-| 输入 | [v2.2](https://github.com/zhuguadundan/InvoiceVision/tree/v2.2) 快速模式 | v3.0 自动识别 | 提速 |
+| 输入 | [v2.2](https://github.com/zhuguadundan/InvoiceVision/tree/v2.2) 快速模式 | v3.1 自动识别 | 提速 |
 | --- | ---: | ---: | ---: |
-| 4 张 PNG 与 2 张 JPEG | 3.363 秒/页 | 0.364 秒/页 | 约 9.2 倍 |
-| 2 份电子 PDF，共 6 页 | 3.486 秒/页 | 0.00424 秒/页 | 约 823 倍 |
+| 4 张 PNG 与 2 张 JPEG | 3.363 秒/页 | 0.4305 秒/页 | 约 7.8 倍 |
+| 2 份电子 PDF，共 6 页 | 3.486 秒/页 | 0.00511 秒/页 | 约 682 倍 |
 
-电子 PDF 的提速主要来自直接读取文字层，扫描 PDF 仍需运行 OCR。两个版本的模型规模与预处理流程不同。旧版使用 PaddleOCR 3.1.1、PaddlePaddle 3.1.1、PaddleX 3.1.3 和本机缓存的 PP-OCRv5 server 模型。
+v2.2 列沿用同机历史基准，v3.1 列为本次复测。电子 PDF 的提速主要来自直接读取文字层，扫描 PDF 仍需运行 OCR。两个版本的模型规模与预处理流程不同。旧版使用 PaddleOCR 3.1.1、PaddlePaddle 3.1.1、PaddleX 3.1.3 和本机缓存的 PP-OCRv5 server 模型。
 
 两组输入均按开票公司、号码、日期、价税合计和首个项目各计一分，金额按数值比较。每组匹配数由 20/30 提高到 30/30。样本用于开发和回归测试，结果不能推算真实票据的准确率。
 
@@ -89,11 +96,13 @@ uv pip install -r requirements.txt
 from MainAction import recognize
 from export import export_excel
 
-pages = list(recognize("发票.pdf"))
-for page in pages:
-    print(page.page, page.kind, page.status)
-export_excel("识别结果.xlsx", pages)
+results = list(recognize("发票.zip"))
+for result in results:
+    print(result.path.name, result.page_label, result.kind, result.status)
+export_excel("识别结果.xlsx", results)
 ```
+
+`recognize()` 每次处理一个输入文件。它会在单个 ZIP 内去重，多个 ZIP 之间的去重由桌面端维护。
 
 从旧版接口迁移的开发者请参阅[代码导航](PROJECT_STRUCTURE.md)。
 
