@@ -12,7 +12,7 @@ import pymupdf as pdf
 from PIL import Image, ImageOps
 
 from layout import Box, aligned_tables, lines, ruled_tables
-from OCRInvoice import SPLIT_HEADER, extract, invoice_table, normalize
+from OCRInvoice import RETRY_DETAIL, check_details, extract, invoice_table, normalize
 
 SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".zip")
 
@@ -107,6 +107,8 @@ def analyze_rows(path, page, source, rows, gray):
     if not tables:
         tables = aligned_tables(rows)
     fields, warnings = extract(rows, tables)
+    if detail:
+        check_details(detail, fields, warnings)
     warnings.extend(layout_warnings)
     if not text:
         warnings.append("未识别到文字")
@@ -127,6 +129,25 @@ def read_boxes(bgr, ocr):
 
 
 def scan(path, page, rgb, detailed):
+    results = scan_once(path, page, rgb, detailed)
+    # Try fine detection first, then enlarge only if columns or digits are still missing.
+    for scale in ((1.25,) if detailed else (1, 1.25)):
+        if not any(RETRY_DETAIL.intersection(r.warnings) for r in results):
+            break
+        image = rgb if scale == 1 else cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        retry = scan_once(path, page, image, True)
+        if len(retry) != len(results):
+            continue
+        for i, (old, new) in enumerate(zip(results, retry)):
+            if (RETRY_DETAIL.intersection(old.warnings) and not RETRY_DETAIL.intersection(new.warnings)
+                    and old.invoice_key == new.invoice_key and new.tables
+                    and new.tables[0][0][:2] == ["项目名称", "规格型号"]
+                    and all(new.fields.get(k) == v for k, v in old.fields.items() if k != "项目名称" and v != "")):
+                results[i] = new
+    return results
+
+
+def scan_once(path, page, rgb, detailed):
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     ocr = engine(detailed)
     result, flipped = read_boxes(bgr, ocr)
@@ -150,11 +171,7 @@ def scan(path, page, rgb, detailed):
             polygons = cv2.transform(polygons, matrix)
         for points, text, score in zip(polygons, result.txts, result.scores):
             boxes.append(Box(*points.min(axis=0), *points.max(axis=0), text, score))
-    results = analyze(path, page, "PP-OCRv6", boxes, gray)
-    # A split header can make the invoice border look like a two-column table.
-    if not detailed and any(SPLIT_HEADER in r.warnings for r in results):
-        return scan(path, page, rgb, True)
-    return results
+    return analyze(path, page, "PP-OCRv6", boxes, gray)
 
 
 def pdf_page(path, page, detailed, force):

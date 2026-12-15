@@ -9,6 +9,10 @@ FIELDS = ("开票公司", "发票号码", "日期", "金额（价税合计）", 
           "购买方", "发票代码", "购买方税号", "销售方税号", "不含税金额", "税额")
 MONEY = r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.,])"
 SPLIT_HEADER = "发票明细表头未能分列"
+JOINED_MODEL = "项目名称与规格型号可能连在一起"
+CHECK_QUANTITY = "请核对明细数量、单价和金额"
+CHECK_TOTALS = "明细金额或税额与合计不符"
+RETRY_DETAIL = {SPLIT_HEADER, JOINED_MODEL, CHECK_QUANTITY, CHECK_TOTALS}
 
 
 def normalize(text):
@@ -122,7 +126,7 @@ def invoice_table(rows, warnings):
         headers = [normalize(b.text) for b in row]
         if (headers[:6] != ["项目名称", "规格型号", "单位", "数量", "单价", "金额"]
                 or len(headers) != 8 or not headers[6].startswith("税率") or headers[7] != "税额"):
-            if "".join(headers).startswith("项目名称规格型号单位数量单价金额税率"):
+            if re.match(r"项目名称规格型号单?位?数量单价金额税率", "".join(headers)):
                 warnings.append(SPLIT_HEADER)
             continue
         table = [headers]
@@ -152,7 +156,7 @@ def invoice_table(rows, warnings):
                                 cells[0], cells[1] = name, cells[0][len(name):]
                             break
                         if not cells[1]:
-                            warnings.append("项目名称与规格型号可能连在一起")
+                            warnings.append(JOINED_MODEL)
                     continue
                 if b.left < row[3].right and b.right >= row[4].x:
                     if re.fullmatch(r"-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?", b.text):
@@ -180,6 +184,23 @@ def invoice_table(rows, warnings):
                 warnings.append("折扣行项目名称可能不完整")
         return table if len(table) > 1 else []
     return []
+
+
+def check_details(detail, fields, warnings):
+    for row in detail[1:]:
+        qty, price, total = [normalize(s).replace(",", "") for s in row[3:6]]
+        if not qty and not price:  # Discounts and some services have no quantity or price.
+            continue
+        if (not all(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", v) for v in (qty, price, total))
+                or abs(Decimal(qty) * Decimal(price) - Decimal(total)) > Decimal("0.005")):
+            warnings.append(CHECK_QUANTITY)
+            break
+    for col, key in [(5, "不含税金额"), (7, "税额")]:
+        values = [normalize(row[col]) for row in detail[1:]]
+        if (fields.get(key, "") != "" and all(re.fullmatch(MONEY, v) for v in values)
+                and sum(Decimal(v.replace(",", "")) for v in values) != fields[key]):
+            warnings.append(CHECK_TOTALS)
+            break
 
 
 def project(rows, tables):

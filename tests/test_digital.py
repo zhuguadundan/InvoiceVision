@@ -144,11 +144,30 @@ class DigitalInvoices(unittest.TestCase):
             self.assertIn("数量", r.status)
             self.assertEqual(r.tables[0][1][3:5], ["", ""])
 
+    def test_inconsistent_or_missing_quantity(self):
+        def line(values):
+            return [Box(i * 100, 0, i * 100 + 40, 10, s) for i, s in enumerate(values)]
+
+        titles = line(["项目名称", "规格型号", "单位", "数量", "单价", "金额", "税率", "税额"])
+        for qty, price in [("33", "50.00"), ("", "100.00"), ("1", "")]:
+            item = line(["*文具*笔", "", "盒", qty, price, "100.00", "13%", "13.00"])
+            r = analyze_rows(self.root, 1, "PP-OCRv6", [titles, item], None)
+            self.assertIn("数量", r.status)
+
+        item = line(["*文具*笔", "", "盒", "1", "50.00", "50.00", "13%", "6.50"])
+        totals = line(["合计", "100.00", "13.00"])
+        rows = [titles, item, totals, line(["价税合计（小写）¥113.00"])]
+        r = analyze_rows(self.root, 1, "PP-OCRv6", rows, None)
+        self.assertIn("明细金额", r.status)
+
     def test_split_header_retries_at_higher_resolution(self):
         def detected(unit):
             titles = ["项目名称", "规格型号", *unit, "数量", "单价", "金额", "税率", "税额"]
-            boxes = [[[x, 0], [x+40, 0], [x+40, 8], [x, 8]] for x in range(0, len(titles)*50, 50)]
-            return SimpleNamespace(boxes=np.array(boxes), txts=titles, scores=[1] * len(titles)), False
+            item = ["*文具*笔", "A", "盒", "1", "50.00", "50.00", "13%", "6.50"]
+            words = titles + item
+            boxes = [[[x, y], [x+40, y], [x+40, y+8], [x, y+8]]
+                     for y, cells in [(0, titles), (20, item)] for x in range(0, len(cells)*50, 50)]
+            return SimpleNamespace(boxes=np.array(boxes), txts=words, scores=[1] * len(words)), False
 
         image = np.full((60, 500, 3), 255, np.uint8)
         with patch("MainAction.engine") as engine, patch("MainAction.read_boxes", side_effect=[
@@ -157,3 +176,4 @@ class DigitalInvoices(unittest.TestCase):
             result, = scan(self.root, 1, image, False)
         self.assertEqual([c.args[0] for c in engine.call_args_list], [False, True])
         self.assertIn("单位", result.text)
+        self.assertEqual(result.tables[0][1][3:6], ["1", "50.00", "50.00"])
