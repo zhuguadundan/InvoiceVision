@@ -4,8 +4,11 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 from zipfile import ZipFile
 
+import numpy as np
 import pymupdf as pdf
 from openpyxl import load_workbook
 from samples import put
@@ -13,7 +16,7 @@ from samples import put
 from export import export_excel
 from InvoiceVision import Batch
 from layout import Box
-from MainAction import analyze_rows, recognize
+from MainAction import analyze_rows, recognize, scan
 
 
 def tickets(*numbers):
@@ -124,3 +127,33 @@ class DigitalInvoices(unittest.TestCase):
         rows.pop(4)
         r = analyze_rows(self.root, 1, "PP-OCRv6", rows, None)
         self.assertIn("折扣", r.status)
+
+    def test_joined_quantity_requires_a_unique_matching_amount(self):
+        def row(values):
+            return [Box(i * 100, 0, i * 100 + 40, 10, value) for i, value in enumerate(values)]
+
+        headers = row(["项目名称", "规格型号", "单位", "数量", "单价", "金额", "税率", "税额"])
+        item = row(["*文具*铅笔", "", "盒", "", "", "25.56", "13%", "3.32"])
+        item[3:5] = [Box(310, 0, 440, 10, "212.7798")]
+        rows = [headers, item, row(["价税合计"])]
+        r = analyze_rows(self.root, 1, "PP-OCRv6", rows, None)
+        self.assertEqual(r.tables[0][1][3:5], ["2", "12.7798"])
+        for value, total in [("212.7798", "12.00"), ("111.00", "11.00")]:
+            item[3].text, item[4].text = value, total
+            r = analyze_rows(self.root, 1, "PP-OCRv6", rows, None)
+            self.assertIn("数量", r.status)
+            self.assertEqual(r.tables[0][1][3:5], ["", ""])
+
+    def test_split_header_retries_at_higher_resolution(self):
+        def detected(unit):
+            titles = ["项目名称", "规格型号", *unit, "数量", "单价", "金额", "税率", "税额"]
+            boxes = [[[x, 0], [x+40, 0], [x+40, 8], [x, 8]] for x in range(0, len(titles)*50, 50)]
+            return SimpleNamespace(boxes=np.array(boxes), txts=titles, scores=[1] * len(titles)), False
+
+        image = np.full((60, 500, 3), 255, np.uint8)
+        with patch("MainAction.engine") as engine, patch("MainAction.read_boxes", side_effect=[
+            detected(["单", "位"]), detected(["单位"])
+        ]):
+            result, = scan(self.root, 1, image, False)
+        self.assertEqual([c.args[0] for c in engine.call_args_list], [False, True])
+        self.assertIn("单位", result.text)

@@ -12,7 +12,7 @@ import pymupdf as pdf
 from PIL import Image, ImageOps
 
 from layout import Box, aligned_tables, lines, ruled_tables
-from OCRInvoice import extract, invoice_table, normalize
+from OCRInvoice import SPLIT_HEADER, extract, invoice_table, normalize
 
 SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".zip")
 
@@ -150,7 +150,11 @@ def scan(path, page, rgb, detailed):
             polygons = cv2.transform(polygons, matrix)
         for points, text, score in zip(polygons, result.txts, result.scores):
             boxes.append(Box(*points.min(axis=0), *points.max(axis=0), text, score))
-    return analyze(path, page, "PP-OCRv6", boxes, gray)
+    results = analyze(path, page, "PP-OCRv6", boxes, gray)
+    # A split header can make the invoice border look like a two-column table.
+    if not detailed and any(SPLIT_HEADER in r.warnings for r in results):
+        return scan(path, page, rgb, True)
+    return results
 
 
 def pdf_page(path, page, detailed, force):

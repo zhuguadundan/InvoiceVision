@@ -2,12 +2,13 @@
 import re
 import unicodedata
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
 
 FIELDS = ("开票公司", "发票号码", "日期", "金额（价税合计）", "项目名称",
           "购买方", "发票代码", "购买方税号", "销售方税号", "不含税金额", "税额")
 MONEY = r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.,])"
+SPLIT_HEADER = "发票明细表头未能分列"
 
 
 def normalize(text):
@@ -45,13 +46,15 @@ def parties(rows):
     side = None
     label = r"购买方|购方|销售方|销方|开票单位"
     tax = r"(?:信用代码|纳税人识别号|税号):?([A-Z0-9]{15,20})(?![A-Z0-9])"
-    for row in rows:
-        line = "".join(row)
+    for boxes in rows:
+        row = [b.text.strip() for b in boxes if "下载次数" not in b.text]
+        line = normalize("".join(row))
         # Vertical role labels straddle both columns. Never append them to a name.
         if line.count("名称:") == 2:
             clean = "".join(x for x in row if x not in ("购", "买", "方", "信", "息", "销", "售", "购买方信息", "销售方信息"))
-            if not re.search(label, clean):
-                _, names["买"], names["卖"] = clean.split("名称:")
+            parts = re.split(r"名\s*称\s*[:：]", clean)
+            if len(parts) == 3 and not re.search(label, clean):
+                names["买"], names["卖"] = parts[1].strip(), parts[2].strip()
                 continue
         # A personal buyer often has a blank ID. Keep its column in place.
         parts = re.split(r"(?:信用代码(?:/纳税人识别号)?|纳税人识别号|税号):?", line)
@@ -69,9 +72,9 @@ def parties(rows):
                 continue
             if role or section.startswith("名称:"):
                 value = re.sub(rf"^(?:{label})?(?:信息)?:?(?:名称)?:?", "", section)
-                value = re.split(r"统一社会|纳税人|税号|地址|开户行", value)[0]
+                value = re.split(r"统一社会|纳税人|税号|地址|电话|开户银行|开户行|银行[账帐][户号]", value)[0]
                 if value:
-                    names[side] = value
+                    names.setdefault(side, value)
             code = first(tax, section)
             if code:
                 ids[side] = code.upper()
@@ -98,12 +101,29 @@ def totals(text, rows):
     return amount(gross), amount(net), amount(tax)
 
 
+def split_quantity_price(text, total):
+    """Only split joined digits when a single quantity × price matches the printed amount."""
+    total = normalize(total).replace(",", "")
+    if len(text) > 26 or not re.fullmatch(MONEY, total):
+        return None
+    matches = []
+    for i in range(1, len(text.partition(".")[0])):
+        qty, price = text[:i], text[i:]
+        if re.fullmatch(r"[1-9]\d*", qty) and re.fullmatch(r"(?:0|[1-9]\d*)(?:\.\d+)?", price):
+            product = Decimal(qty) * Decimal(price)
+            if product.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == Decimal(total):
+                matches.append((qty, price))
+    return matches[0] if len(matches) == 1 else None
+
+
 def invoice_table(rows, warnings):
     """Locate the eight printed VAT columns independently of the surrounding form."""
     for index, row in enumerate(rows):
         headers = [normalize(b.text) for b in row]
         if (headers[:6] != ["项目名称", "规格型号", "单位", "数量", "单价", "金额"]
                 or len(headers) != 8 or not headers[6].startswith("税率") or headers[7] != "税额"):
+            if "".join(headers).startswith("项目名称规格型号单位数量单价金额税率"):
+                warnings.append(SPLIT_HEADER)
             continue
         table = [headers]
         for i in range(index + 1, len(rows)):
@@ -112,6 +132,7 @@ def invoice_table(rows, warnings):
             if text.startswith(("合计", "价税合计", "计¥", "备注", "开票人")):
                 break
             cells = [""] * len(row)
+            joined = ""
             for b in line:
                 # OCR may join adjacent columns into one box across the header centres.
                 if b.left < row[0].x and b.right >= row[1].x:
@@ -133,11 +154,21 @@ def invoice_table(rows, warnings):
                         if not cells[1]:
                             warnings.append("项目名称与规格型号可能连在一起")
                     continue
-                if b.left < row[3].right and b.right >= row[4].x and re.fullmatch(r"-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?", b.text):
-                    cells[3], cells[4] = b.text.split()
-                    continue
+                if b.left < row[3].right and b.right >= row[4].x:
+                    if re.fullmatch(r"-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?", b.text):
+                        cells[3], cells[4] = b.text.split()
+                        continue
+                    if re.fullmatch(r"\d+(?:\.\d+)?", b.text):
+                        joined = b.text
+                        continue
                 col = min(range(len(row)), key=lambda j: abs(row[j].x - b.x))
                 cells[col] += b.text.strip()
+            if joined:
+                pair = split_quantity_price(joined, cells[5])
+                if pair:
+                    cells[3], cells[4] = pair
+                else:
+                    warnings.append("数量和单价无法按金额拆分，请核对原文")
             if len(table) > 1 and not any(cells[2:]) and not cells[0].startswith("*"):
                 table[-1][0] += cells[0]
                 table[-1][1] += cells[1]
@@ -171,7 +202,7 @@ def extract(rows, tables):
         return {}, []
     number = first(r"(?:发票号(?:码)?|票据号码|No\.?):?\n?(\d{6,20})(?!\d)", text)
     code = first(r"发票代码:?\n?(\d{10,12})(?!\d)", text)
-    names, ids = parties(tokens)
+    names, ids = parties(rows)
     gross, net, tax = totals(text, raw)
     fields = dict(zip(FIELDS, (
         names.get("卖", ""), number, invoice_date(text, rows), gross, project(raw, tables),
