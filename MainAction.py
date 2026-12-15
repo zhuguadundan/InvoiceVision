@@ -1,7 +1,10 @@
 """Read local files one page at a time. No intermediate page files."""
 from dataclasses import dataclass, field
 from functools import cache
+from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
+from zipfile import ZipFile
 
 import cv2
 import numpy as np
@@ -9,9 +12,9 @@ import pymupdf as pdf
 from PIL import Image, ImageOps
 
 from layout import Box, aligned_tables, lines, ruled_tables
-from OCRInvoice import extract
+from OCRInvoice import RETRY_DETAIL, check_details, extract, invoice_table, normalize
 
-SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
+SUFFIXES = (".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".zip")
 
 
 @dataclass
@@ -24,6 +27,19 @@ class Result:
     tables: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     error: str = ""
+    part: int = 0
+
+    @property
+    def page_label(self):
+        return f"{self.page}-{self.part}" if self.part else self.page
+
+    @property
+    def invoice_key(self):
+        number = self.fields.get("发票号码", "")
+        gross = self.fields.get("金额（价税合计）", "")
+        if len(number) == 20 and gross != "":
+            return number, gross
+        return None
 
     @property
     def kind(self):
@@ -59,14 +75,44 @@ def engine(detailed):
 
 def analyze(path, page, source, boxes, gray):
     rows = lines(boxes)
+    # Split stacked invoices in the whitespace after the previous total.
+    cuts = [0]
+    number_seen = False
+    total = None
+    for i, row in enumerate(rows):
+        text = normalize("".join(b.text for b in row))
+        if "发票号码" in text:
+            if total is not None:
+                cuts.append(max(range(total + 1, i + 1), key=lambda j: rows[j][0].y - rows[j-1][0].y))
+            number_seen, total = True, None
+        elif number_seen and "价税合计" in text:
+            total = i
+    cuts.append(len(rows))
+    results = []
+    for index, (start, end) in enumerate(pairwise(cuts), 1):
+        result = analyze_rows(path, page, source, rows[start:end], gray)
+        if len(cuts) > 2:
+            result.part = index
+        results.append(result)
+    return results
+
+
+def analyze_rows(path, page, source, rows, gray):
     text = "\n".join("\t".join(b.text for b in row) for row in rows)
-    tables = ruled_tables(gray, rows) if gray is not None and rows else []
+    layout_warnings = []
+    detail = invoice_table(rows, layout_warnings)
+    tables = [detail] if detail else []
+    if not tables and gray is not None and rows:
+        tables = ruled_tables(gray, rows)
     if not tables:
         tables = aligned_tables(rows)
     fields, warnings = extract(rows, tables)
+    if detail:
+        check_details(detail, fields, warnings)
+    warnings.extend(layout_warnings)
     if not text:
         warnings.append("未识别到文字")
-    low = sum(b.score < 0.85 for b in boxes)
+    low = sum(b.score < 0.85 for row in rows for b in row)
     if low:
         warnings.append(f"{low} 个文本框置信度偏低")
     return Result(path, page, source, text, fields, tables, warnings)
@@ -83,6 +129,25 @@ def read_boxes(bgr, ocr):
 
 
 def scan(path, page, rgb, detailed):
+    results = scan_once(path, page, rgb, detailed)
+    # Try fine detection first, then enlarge only if columns or digits are still missing.
+    for scale in ((1.25,) if detailed else (1, 1.25)):
+        if not any(RETRY_DETAIL.intersection(r.warnings) for r in results):
+            break
+        image = rgb if scale == 1 else cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        retry = scan_once(path, page, image, True)
+        if len(retry) != len(results):
+            continue
+        for i, (old, new) in enumerate(zip(results, retry)):
+            if (RETRY_DETAIL.intersection(old.warnings) and not RETRY_DETAIL.intersection(new.warnings)
+                    and old.invoice_key == new.invoice_key and new.tables
+                    and new.tables[0][0][:2] == ["项目名称", "规格型号"]
+                    and all(new.fields.get(k) == v for k, v in old.fields.items() if k != "项目名称" and v != "")):
+                results[i] = new
+    return results
+
+
+def scan_once(path, page, rgb, detailed):
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     ocr = engine(detailed)
     result, flipped = read_boxes(bgr, ocr)
@@ -123,6 +188,11 @@ def pdf_page(path, page, detailed, force):
         if text and not sparse_scan and not broken:
             page.set_rotation(0)
             scale = min(1, 2000 / max(page.rect.width, page.rect.height))
+            if "发票号码" in text and "项目名称" in text:
+                # Spans preserve spaced headers (e.g. 单 位) and model names with spaces.
+                blocks = page.get_text("dict", flags=pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES)["blocks"]
+                words = [(*s["bbox"], s["text"]) for block in blocks for line in block["lines"]
+                         for s in line["spans"] if s["text"].strip()]
             boxes = [Box(*(v * scale for v in w[:4]), w[4]) for w in words]
             gray = None
             if page.get_cdrawings():
@@ -135,18 +205,56 @@ def pdf_page(path, page, detailed, force):
     return scan(path, number, rgb, detailed)
 
 
+def archive_pdfs(archive, prefix, nested=False):
+    # Read the individual originals before any combined PDF. Nothing is extracted to disk.
+    members = sorted(archive.infolist(), key=lambda e: not e.filename.lower().endswith(".zip"))
+    for entry in members:
+        member = prefix / Path(entry.filename).name
+        suffix = member.suffix.lower()
+        if suffix not in (".zip", ".pdf") or (nested and suffix == ".zip"):
+            continue
+        if entry.file_size > 128 * 1024 * 1024:
+            raise ValueError("压缩包内单个文件超过 128 MiB")
+        if suffix == ".zip":
+            with ZipFile(BytesIO(archive.read(entry))) as inner:
+                yield from archive_pdfs(inner, member, True)
+        else:
+            yield member, archive.read(entry)
+
+
+def pdf_results(path, detailed, force, data=None):
+    try:
+        with (pdf.open(path) if data is None else pdf.open(stream=data, filetype="pdf")) as doc:
+            if doc.needs_pass:
+                raise ValueError("请先解密 PDF")
+            for i in range(len(doc)):
+                try:
+                    yield from pdf_page(path, doc[i], detailed, force)
+                except Exception as exc:  # noqa: BLE001 - keep reading subsequent pages
+                    yield Result(path, i + 1, error=str(exc))
+    except (RuntimeError, ValueError, OSError) as exc:
+        yield Result(path, 0, error=str(exc))
+
+
 def recognize(path, detailed=False, force=False):
     path = Path(path)
     try:
-        if path.suffix.lower() == ".pdf":
-            with pdf.open(path) as doc:
-                if doc.needs_pass:
-                    raise ValueError("请先解密 PDF")
-                for i in range(len(doc)):
-                    try:
-                        yield pdf_page(path, doc[i], detailed, force)
-                    except Exception as exc:  # noqa: BLE001 - preserve subsequent pages in a batch
-                        yield Result(path, i + 1, error=str(exc))
+        if path.suffix.lower() == ".zip":
+            seen = set()
+            with ZipFile(path) as archive:
+                found = False
+                for member, data in archive_pdfs(archive, path):
+                    found = True
+                    for result in pdf_results(member, detailed, force, data):
+                        key = result.invoice_key
+                        if key and key in seen:
+                            continue
+                        seen.add(key)
+                        yield result
+                if not found:
+                    raise ValueError("压缩包内没有 PDF 文件")
+        elif path.suffix.lower() == ".pdf":
+            yield from pdf_results(path, detailed, force)
         else:
             with Image.open(path) as image:
                 for i in range(image.n_frames if image.format == "TIFF" else 1):
@@ -155,6 +263,6 @@ def recognize(path, detailed=False, force=False):
                     frame.thumbnail((3000, 3000))
                     if "A" in frame.getbands() or "transparency" in frame.info:
                         frame = Image.alpha_composite(Image.new("RGBA", frame.size, "white"), frame.convert("RGBA"))
-                    yield scan(path, i + 1, np.asarray(frame.convert("RGB")), detailed)
+                    yield from scan(path, i + 1, np.asarray(frame.convert("RGB")), detailed)
     except Exception as exc:  # noqa: BLE001 - report decoder and inference failures per file
         yield Result(path, 0, error=str(exc))

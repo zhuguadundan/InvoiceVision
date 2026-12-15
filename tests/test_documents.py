@@ -34,6 +34,20 @@ class Fields(unittest.TestCase):
         self.assertTrue(warnings)
         self.assertTrue(all(fields[k] == "" for k in FIELDS[:4]))
 
+    def test_bank_details_do_not_replace_names(self):
+        fields, _ = parse("电子发票", "购|名称：示例医院|销|名称：示例（华东）有限公司",
+                          "项目名称|规格型号", "价税合计（小写）¥100.00",
+                          "备|购方开户银行：甲行；银行账号：12345",
+                          "注|销方开户银行：乙行；销方银行账号：67890")
+        self.assertEqual(fields["购买方"], "示例医院")
+        self.assertEqual(fields["开票公司"], "示例（华东）有限公司")
+
+    def test_bank_details_alone_are_not_names(self):
+        fields, warnings = parse("电子发票", "购方银行账号：12345", "销方开户银行：乙行；银行账号：67890")
+        self.assertEqual(fields["购买方"], "")
+        self.assertEqual(fields["开票公司"], "")
+        self.assertIn("开票公司", warnings[0])
+
     def test_amount_check(self):
         fields, warnings = parse("合计|20.11|0.12", "价税合计：20.22")
         self.assertEqual(fields["税额"], Decimal("0.12"))

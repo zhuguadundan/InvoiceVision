@@ -44,6 +44,8 @@ class Batch(QThread):
         super().__init__()
         self.paths = paths
         self.mode = mode
+        self.duplicates = 0
+        self.archive_keys = set()
 
     def run(self):
         for i, path in enumerate(self.paths, 1):
@@ -51,7 +53,13 @@ class Batch(QThread):
                 return
             self.progress.emit(f"正在识别 {i} / {len(self.paths)}    {path.name}")
             for result in recognize(path, detailed=self.mode != 0, force=self.mode == 2):
-                self.ready.emit(result)
+                key = result.invoice_key if path.suffix.lower() == ".zip" else None
+                if key in self.archive_keys:
+                    self.duplicates += 1
+                else:
+                    if key:
+                        self.archive_keys.add(key)
+                    self.ready.emit(result)
                 if self.isInterruptionRequested():
                     return
 
@@ -152,7 +160,7 @@ class Window(QMainWindow):
         art.setPixmap(vector(PAPER, 242, 143, "0 0 228 135"))
         welcome.addWidget(art, 0, Qt.AlignCenter)
         welcome.addWidget(label("拖入发票或表格，开始识别", "intro"), 0, Qt.AlignCenter)
-        welcome.addWidget(label("支持 PDF、PNG、JPG、BMP、TIFF 和 WebP，可一次添加多个文件", "muted"), 0, Qt.AlignCenter)
+        welcome.addWidget(label("支持 PDF、发票 ZIP、PNG、JPG、BMP、TIFF 和 WebP", "muted"), 0, Qt.AlignCenter)
         welcome.addSpacing(10)
         actions = QHBoxLayout()
         actions.setSpacing(14)
@@ -241,7 +249,7 @@ class Window(QMainWindow):
 
     def choose_files(self):
         patterns = " ".join("*" + s for s in SUFFIXES)
-        paths, _ = QFileDialog.getOpenFileNames(self, "选择 PDF 或图片", "", f"文档 ({patterns})")
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择 PDF、发票 ZIP 或图片", "", f"文档 ({patterns})")
         if paths:
             self.add_paths([Path(path) for path in paths])
 
@@ -260,7 +268,7 @@ class Window(QMainWindow):
         if files:
             self.start(list(files))
         else:
-            self.status.setText("没有找到支持的 PDF 或图片。")
+            self.status.setText("没有找到支持的 PDF、发票 ZIP 或图片。")
 
     def reset(self):
         self.results.clear()
@@ -288,6 +296,8 @@ class Window(QMainWindow):
     def start(self, paths):
         self.busy(True)
         self.worker = Batch(paths, self.mode.currentIndex())
+        self.worker.archive_keys.update(r.invoice_key for r in self.results
+                                        if r.path.parent.suffix.lower() == ".zip" and r.invoice_key)
         self.worker.progress.connect(self.status.setText)
         self.worker.ready.connect(self.receive)
         self.worker.finished.connect(self.finished)
@@ -303,7 +313,7 @@ class Window(QMainWindow):
             status, symbol, color = "待核对", "warning", "#aa5d00"
         else:
             status, symbol, color = "完成", "ok", "#08776c"
-        add_row(self.summary, [result.path.name, result.page or "—", result.kind,
+        add_row(self.summary, [result.path.name, result.page_label or "—", result.kind,
                                f"¥ {amount:,.2f}" if amount != "" else "—", status])
         row = len(self.results) - 1
         name = self.summary.item(row, 0)
@@ -353,7 +363,8 @@ class Window(QMainWindow):
         self.busy(False)
         failed = sum(bool(r.error) for r in self.results)
         check = sum(bool(r.warnings) for r in self.results)
-        self.status.setText(f"共 {len(self.results)} 条记录    待核对 {check}    失败 {failed}")
+        duplicates = f"    已跳过跨包重复发票 {self.worker.duplicates} 张" if self.worker.duplicates else ""
+        self.status.setText(f"共 {len(self.results)} 条记录    待核对 {check}    失败 {failed}{duplicates}")
 
     def save(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出结果", "识别结果.xlsx", "Excel (*.xlsx)")
